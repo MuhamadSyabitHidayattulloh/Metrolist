@@ -23,13 +23,16 @@ import com.metrolist.music.constants.AudioQualityKey
 import coil3.imageLoader
 import coil3.request.ImageRequest
 import com.metrolist.music.db.MusicDatabase
+import com.metrolist.music.db.entities.ArtistEntity
 import com.metrolist.music.db.entities.FormatEntity
 import com.metrolist.music.db.entities.LyricsEntity
+import com.metrolist.music.db.entities.SongArtistMap
 import com.metrolist.music.db.entities.SongEntity
 import com.metrolist.music.di.DownloadCache
 import com.metrolist.music.di.PlayerCache
 import com.metrolist.music.lyrics.LyricsHelper
 import com.metrolist.music.models.toMediaMetadata
+import com.metrolist.music.ui.utils.resize
 import com.metrolist.music.utils.YTPlayerUtils
 import com.metrolist.music.utils.enumPreference
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -129,13 +132,14 @@ constructor(
                 )
 
                 val now = LocalDateTime.now()
-                val existing = getSongByIdBlocking(mediaId)?.song
+                val existing = getSongByIdBlocking(mediaId)
 
                 val updatedSong = if (existing != null) {
-                    if (existing.dateDownload == null) {
-                        existing.copy(dateDownload = now)
+                    val song = existing.song
+                    if (song.dateDownload == null) {
+                        song.copy(dateDownload = now)
                     } else {
-                        existing
+                        song
                     }
                 } else {
                     SongEntity(
@@ -149,6 +153,25 @@ constructor(
                 }
 
                 upsert(updatedSong)
+
+                if (existing == null || existing.orderedArtists.isEmpty()) {
+                    playbackData.videoDetails?.author?.let { author ->
+                        val artistId = artistByName(author)?.id ?: ArtistEntity.generateArtistId()
+                        insert(
+                            ArtistEntity(
+                                id = artistId,
+                                name = author,
+                            )
+                        )
+                        insert(
+                            SongArtistMap(
+                                songId = mediaId,
+                                artistId = artistId,
+                                position = 0,
+                            )
+                        )
+                    }
+                }
             }
 
             val streamUrl = playbackData.streamUrl.let {
@@ -210,6 +233,14 @@ constructor(
                                                 .data(url)
                                                 .build()
                                             context.imageLoader.enqueue(request)
+
+                                            val resizedUrl = url.resize(544, 544)
+                                            if (resizedUrl != url) {
+                                                val resizedRequest = ImageRequest.Builder(context)
+                                                    .data(resizedUrl)
+                                                    .build()
+                                                context.imageLoader.enqueue(resizedRequest)
+                                            }
                                         }
                                     }
                                 }
