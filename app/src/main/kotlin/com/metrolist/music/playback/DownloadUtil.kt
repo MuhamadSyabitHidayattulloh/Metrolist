@@ -20,11 +20,19 @@ import androidx.media3.exoplayer.offline.DownloadNotificationHelper
 import com.metrolist.innertube.YouTube
 import com.metrolist.music.constants.AudioQuality
 import com.metrolist.music.constants.AudioQualityKey
+import coil3.imageLoader
+import coil3.request.ImageRequest
 import com.metrolist.music.db.MusicDatabase
+import com.metrolist.music.db.entities.ArtistEntity
 import com.metrolist.music.db.entities.FormatEntity
+import com.metrolist.music.db.entities.LyricsEntity
+import com.metrolist.music.db.entities.SongArtistMap
 import com.metrolist.music.db.entities.SongEntity
 import com.metrolist.music.di.DownloadCache
 import com.metrolist.music.di.PlayerCache
+import com.metrolist.music.lyrics.LyricsHelper
+import com.metrolist.music.models.toMediaMetadata
+import com.metrolist.music.ui.utils.resize
 import com.metrolist.music.utils.YTPlayerUtils
 import com.metrolist.music.utils.enumPreference
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -51,11 +59,12 @@ import javax.inject.Singleton
 class DownloadUtil
 @Inject
 constructor(
-    @ApplicationContext context: Context,
+    @ApplicationContext private val context: Context,
     val database: MusicDatabase,
     val databaseProvider: DatabaseProvider,
     @DownloadCache val downloadCache: SimpleCache,
     @PlayerCache val playerCache: SimpleCache,
+    private val lyricsHelper: LyricsHelper,
 ) {
     private val TAG = "DownloadUtil"
     private val connectivityManager = context.getSystemService<ConnectivityManager>()!!
@@ -123,13 +132,14 @@ constructor(
                 )
 
                 val now = LocalDateTime.now()
-                val existing = getSongByIdBlocking(mediaId)?.song
+                val existing = getSongByIdBlocking(mediaId)
 
                 val updatedSong = if (existing != null) {
-                    if (existing.dateDownload == null) {
-                        existing.copy(dateDownload = now)
+                    val song = existing.song
+                    if (song.dateDownload == null) {
+                        song.copy(dateDownload = now)
                     } else {
-                        existing
+                        song
                     }
                 } else {
                     SongEntity(
@@ -143,6 +153,25 @@ constructor(
                 }
 
                 upsert(updatedSong)
+
+                if (existing == null || existing.orderedArtists.isEmpty()) {
+                    playbackData.videoDetails?.author?.let { author ->
+                        val artistId = artistByName(author)?.id ?: ArtistEntity.generateArtistId()
+                        insert(
+                            ArtistEntity(
+                                id = artistId,
+                                name = author,
+                            )
+                        )
+                        insert(
+                            SongArtistMap(
+                                songId = mediaId,
+                                artistId = artistId,
+                                position = 0,
+                            )
+                        )
+                    }
+                }
             }
 
             val streamUrl = playbackData.streamUrl.let {
@@ -183,6 +212,37 @@ constructor(
                             when (download.state) {
                                 Download.STATE_COMPLETED -> {
                                     database.updateDownloadedInfo(download.request.id, true, LocalDateTime.now())
+                                    database.getSongById(download.request.id)?.let { song ->
+                                        val mediaMetadata = song.toMediaMetadata()
+
+                                        val lyricsWithProvider = lyricsHelper.getLyrics(mediaMetadata)
+                                        if (lyricsWithProvider.lyrics != LyricsEntity.LYRICS_NOT_FOUND) {
+                                            database.query {
+                                                upsert(
+                                                    LyricsEntity(
+                                                        id = mediaMetadata.id,
+                                                        lyrics = lyricsWithProvider.lyrics,
+                                                        provider = lyricsWithProvider.provider
+                                                    )
+                                                )
+                                            }
+                                        }
+
+                                        mediaMetadata.thumbnailUrl?.let { url ->
+                                            val request = ImageRequest.Builder(context)
+                                                .data(url)
+                                                .build()
+                                            context.imageLoader.enqueue(request)
+
+                                            val resizedUrl = url.resize(544, 544)
+                                            if (resizedUrl != url) {
+                                                val resizedRequest = ImageRequest.Builder(context)
+                                                    .data(resizedUrl)
+                                                    .build()
+                                                context.imageLoader.enqueue(resizedRequest)
+                                            }
+                                        }
+                                    }
                                 }
                                 Download.STATE_FAILED,
                                 Download.STATE_STOPPED,
