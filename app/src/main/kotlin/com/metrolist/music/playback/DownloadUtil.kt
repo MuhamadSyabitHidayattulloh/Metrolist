@@ -17,14 +17,21 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadManager
 import androidx.media3.exoplayer.offline.DownloadNotificationHelper
+import coil3.imageLoader
+import coil3.request.CachePolicy
+import coil3.request.ImageRequest
 import com.metrolist.innertube.YouTube
 import com.metrolist.music.constants.AudioQuality
 import com.metrolist.music.constants.AudioQualityKey
 import com.metrolist.music.db.MusicDatabase
 import com.metrolist.music.db.entities.FormatEntity
+import com.metrolist.music.db.entities.LyricsEntity
+import com.metrolist.music.db.entities.Song
 import com.metrolist.music.db.entities.SongEntity
 import com.metrolist.music.di.DownloadCache
 import com.metrolist.music.di.PlayerCache
+import com.metrolist.music.lyrics.LyricsHelper
+import com.metrolist.music.models.toMediaMetadata
 import com.metrolist.music.utils.YTPlayerUtils
 import com.metrolist.music.utils.enumPreference
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -51,11 +58,12 @@ import javax.inject.Singleton
 class DownloadUtil
 @Inject
 constructor(
-    @ApplicationContext context: Context,
+    @ApplicationContext private val context: Context,
     val database: MusicDatabase,
     val databaseProvider: DatabaseProvider,
     @DownloadCache val downloadCache: SimpleCache,
     @PlayerCache val playerCache: SimpleCache,
+    private val lyricsHelper: LyricsHelper,
 ) {
     private val TAG = "DownloadUtil"
     private val connectivityManager = context.getSystemService<ConnectivityManager>()!!
@@ -183,6 +191,7 @@ constructor(
                             when (download.state) {
                                 Download.STATE_COMPLETED -> {
                                     database.updateDownloadedInfo(download.request.id, true, LocalDateTime.now())
+                                    downloadMetadata(download.request.id)
                                 }
                                 Download.STATE_FAILED,
                                 Download.STATE_STOPPED,
@@ -225,6 +234,42 @@ constructor(
             result[cursor.download.request.id] = cursor.download
         }
         downloads.value = result
+    }
+
+    private suspend fun downloadMetadata(songId: String) {
+        val song = database.getSongById(songId) ?: return
+        val mediaMetadata = song.toMediaMetadata()
+
+        // Download lyrics
+        try {
+            val lyricsWithProvider = lyricsHelper.getLyrics(mediaMetadata)
+            if (lyricsWithProvider.lyrics != LyricsEntity.LYRICS_NOT_FOUND) {
+                database.query {
+                    upsert(
+                        LyricsEntity(
+                            id = songId,
+                            lyrics = lyricsWithProvider.lyrics,
+                            provider = lyricsWithProvider.provider
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Timber.tag(TAG).e(e, "Failed to download lyrics for $songId")
+        }
+
+        // Download cover
+        try {
+            song.song.thumbnailUrl?.let { url ->
+                val request = ImageRequest.Builder(context)
+                    .data(url)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .build()
+                context.imageLoader.execute(request)
+            }
+        } catch (e: Exception) {
+            Timber.tag(TAG).e(e, "Failed to download cover for $songId")
+        }
     }
 
     fun getDownload(songId: String): Flow<Download?> = downloads.map { it[songId] }
